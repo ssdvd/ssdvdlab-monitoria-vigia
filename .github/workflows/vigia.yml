@@ -1,0 +1,96 @@
+# Vigia externo do lab: a cada 10 min, de fora da VPS, confere os sites públicos, os apps
+# privados e a saúde da monitoria. Avisa no Telegram só quando o estado muda (caiu ou
+# voltou), comparando com a rodada anterior. É a única peça que avisa se a VPS inteira ou a
+# própria monitoria cair.
+#
+# Repo público (minutos de Actions sem limite), então o log também é público: endereços e IDs
+# vêm de segredos e são mascarados; os nomes só vão na mensagem do Telegram. Não roda em
+# pull_request, então os segredos nunca chegam a código de fora. A entrada na tailnet é por
+# OIDC (só a main dos repos do dono), e a ACL só deixa a tag:ci falar com a porta 443 da VPS.
+name: vigia
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vigia
+  cancel-in-progress: false
+
+jobs:
+  vigiar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+      # Ler a rodada anterior e manter o agendamento ligado (o GitHub desliga cron de repo
+      # público depois de 60 dias sem commit).
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Entrar na tailnet
+        id: tailnet
+        # Falha do Tailscale ou do GitHub não é queda do lab: segue só com os sites públicos.
+        continue-on-error: true
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          log-mode: quiet
+
+      - name: Conferir
+        id: conferir
+        continue-on-error: true
+        env:
+          TAILNET: ${{ steps.tailnet.outcome == 'success' && '1' || '0' }}
+          VIGIA_IP_TAILNET: ${{ secrets.VIGIA_IP_TAILNET }}
+          VIGIA_PRIVADOS: ${{ secrets.VIGIA_PRIVADOS }}
+          VIGIA_SAUDE: ${{ secrets.VIGIA_SAUDE }}
+          RESULTADO: ${{ runner.temp }}/resultado.txt
+        run: bash vigia.sh
+
+      - name: Avisar no Telegram se o estado mudou
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          AGORA: ${{ steps.conferir.outcome }}
+          RESULTADO: ${{ runner.temp }}/resultado.txt
+          RODADA: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          antes=$(gh run list -R "$GITHUB_REPOSITORY" --workflow vigia.yml --status completed -L 1 \
+            --json conclusion -q '.[0].conclusion // "success"')
+          echo "rodada anterior: $antes; agora: $AGORA"
+          mensagem=""
+          [ -s "$RESULTADO" ] || echo "• a conferência não rodou até o fim (ver a rodada)" > "$RESULTADO"
+          if [ "$AGORA" != success ] && [ "$antes" = success ]; then
+            mensagem="🔴 <b>Vigia externo: algo caiu</b>"$'\n'"$(sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' "$RESULTADO")"$'\n\n'"<a href=\"$RODADA\">Ver a rodada</a>"
+          elif [ "$AGORA" = success ] && [ "$antes" != success ]; then
+            mensagem="✅ <b>Vigia externo: tudo de pé de novo</b>"
+          fi
+          if [ -n "$mensagem" ]; then
+            curl -fsS --retry 3 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "parse_mode=HTML" \
+              --data-urlencode "disable_web_page_preview=true" --data-urlencode "text=${mensagem}" > /dev/null
+            echo "aviso enviado"
+          fi
+
+      - name: Manter o agendamento ligado
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/vigia.yml/enable"
+
+      - name: Resultado
+        if: steps.conferir.outcome != 'success'
+        run: exit 1
